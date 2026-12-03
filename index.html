@@ -938,14 +938,64 @@ $('#stop').onclick=()=>stopProg();
 
 /* ---------- som ---------- */
 let ctx=null;
+/* Cria/retoma o AudioContext. Precisa ser chamado DENTRO de um toque do usuário (iOS/Android bloqueiam antes). */
+function getCtx(){
+  ctx=ctx||new (window.AudioContext||window.webkitAudioContext)();
+  if(ctx.state!=='running')ctx.resume();
+  return ctx;
+}
+/* iOS: com a chave de silencioso ligada, Web Audio fica mudo. Tocar um <audio> vazio move o som para o canal de mídia. */
+let _unl=false;
+function unlockAudio(){
+  getCtx();if(_unl)return;_unl=true;
+  try{const a=new Audio('data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=');a.setAttribute('playsinline','');a.loop=true;a.play().catch(()=>{});}catch(e){}
+}
+['pointerdown','touchend','keydown'].forEach(ev=>document.addEventListener(ev,unlockAudio,{passive:true}));
+
+/* Violão: síntese de corda dedilhada (Karplus-Strong) — cada nota é um buffer calculado e guardado em cache */
+const OPENS=[40,45,50,55,59,64]; // E2 A2 D3 G3 B3 E4 (MIDI) — cordas soltas, da mais grave à mais aguda
+const _gcache={};
+function pluck(midi){
+  const sr=ctx.sampleRate,key=midi+'@'+sr;if(_gcache[key])return _gcache[key];
+  const f=440*Math.pow(2,(midi-69)/12),N=sr/f,len=Math.floor(sr*(midi<50?3.2:2.4)),y=new Float32Array(len);
+  const n0=Math.ceil(N)+2;for(let i=0;i<n0;i++)y[i]=Math.random()*2-1;
+  // “palheta”: suaviza o ruído inicial para um ataque menos chiado
+  for(let p=0;p<2;p++){let prev=0;for(let i=0;i<n0;i++){const v=y[i];y[i]=.55*v+.45*prev;prev=v;}}
+  const decay=.9965+Math.min(.0022,(60-midi)*.00012); // graves duram mais
+  for(let i=n0;i<len;i++){
+    const pos=i-N,j=Math.floor(pos),fr=pos-j;
+    const a=y[j]*(1-fr)+y[j+1]*fr,b=y[j-1]*(1-fr)+y[j]*fr; // delay fracionário: afinação exata
+    y[i]=decay*.5*(a+b);
+  }
+  const buf=ctx.createBuffer(1,len,sr);const d=buf.getChannelData(0);
+  let mx=0;for(let i=0;i<len;i++)mx=Math.max(mx,Math.abs(y[i]));
+  for(let i=0;i<len;i++)d[i]=y[i]/(mx||1);
+  return _gcache[key]=buf;
+}
+// notas (MIDI) das cordas do acorde: usa o desenho real do violão (shape); se não houver, usa as notas do acorde
+function guitarNotes(c){
+  let notes=[];const sh=shape(c);
+  if(sh)sh.forEach((fr,i)=>{if(fr>=0)notes.push(OPENS[i]+fr);});
+  if(!notes.length){const base=48+c.root%12;notes=[36+c.root%12].concat(c.iv.map(x=>base+x));}
+  else if(c.bass!==undefined){ // inversão (ex.: G/B): baixo pedido no grave e remove o que ficar abaixo dele
+    let b=36+c.bass;while(b<40)b+=12;notes=[b].concat(notes.filter(m=>m>b+2));}
+  return notes;
+}
 function sound(c,force){
   if(!S.sound&&!force)return;
-  try{ctx=ctx||new (window.AudioContext||window.webkitAudioContext)();if(ctx.state==='suspended')ctx.resume();
-    const now=ctx.currentTime,base=48+((c.root+12-0)%12),f=m=>440*Math.pow(2,(m-69)/12);
-    const notes=c.iv.map(x=>base+x);const bass=c.bass!==undefined?36+c.bass:36+c.root;notes.unshift(bass);
-    notes.forEach((m,k)=>{const o=ctx.createOscillator(),g=ctx.createGain();o.type=k?'triangle':'sine';o.frequency.value=f(m);
-      const t=now+k*.035;g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(k?.09:.16,t+.03);g.gain.exponentialRampToValueAtTime(.0006,t+1.4);
-      o.connect(g).connect(ctx.destination);o.start(t);o.stop(t+1.5);});
+  try{
+    getCtx();
+    const go=()=>{
+      const t0=ctx.currentTime+.03,notes=guitarNotes(c),out=ctx.createGain();
+      out.gain.value=.5;
+      const lp=ctx.createBiquadFilter();lp.type='lowpass';lp.frequency.value=4200; // tira o brilho artificial
+      out.connect(lp).connect(ctx.destination);
+      notes.forEach((m,k)=>{ // “batida” para baixo: cada corda ~28 ms depois da anterior
+        const src=ctx.createBufferSource(),g=ctx.createGain();src.buffer=pluck(m);
+        g.gain.value=.9-k*.04;src.connect(g).connect(out);src.start(t0+k*.028+Math.random()*.006);
+      });
+    };
+    if(ctx.state==='running')go();else ctx.resume().then(go).catch(()=>{});
   }catch(e){}
 }
 
@@ -992,17 +1042,17 @@ function chroma(){
   if(!MIC.prev||MIC.prev.length!==hi-lo+1)MIC.prev=new Float32Array(hi-lo+1).fill(-100);
   let peak=-Infinity,bass=null,flux=0;
   for(let k=lo;k<=hi;k++){
-    const v=Math.max(buf[k],-100),d=v-MIC.prev[k-lo];if(d>0&&v>-80)flux+=d;MIC.prev[k-lo]=v;
+    const v=Math.max(buf[k],-100),d=v-MIC.prev[k-lo];if(d>0&&v>-95)flux+=d;MIC.prev[k-lo]=v;if(v>peak)peak=v;
   }
   MIC.flux.push(flux);if(MIC.flux.length>160)MIC.flux.shift(); // ~8 s de histórico
   for(let k=lo;k<=hi;k++){
-    const db=buf[k];if(db>peak)peak=db;
-    if(db<-80||db<buf[k-1]||db<buf[k+1])continue;              // só picos acima do ruído
+    const db=buf[k];
+    if(db<-100||db<peak-38||db<buf[k-1]||db<buf[k+1])continue; // só picos fortes em relação ao mais alto (funciona com volume baixo)
     const f=k*hz,pc=((Math.round(69+12*Math.log2(f/440))%12)+12)%12;
     ch[pc]+=Math.pow(10,db/20)*(f<300?1.2:1);                  // leve reforço no grave (fundamental/baixo)
-    if(bass===null&&db>-62&&f<330)bass=pc;                     // nota mais grave forte = provável baixo
+    if(bass===null&&db>peak-24&&f<330)bass=pc;                     // nota mais grave forte = provável baixo
   }
-  if(peak<-58)return null;                                      // silêncio: não detecta
+  if(peak<-88)return null;                                      // silêncio: não detecta
   ch.bass=bass;return ch;
 }
 // candidatos: campo harmônico (+ passagens visíveis no mapa) + acordes "visitantes" comuns em louvor.
@@ -1070,7 +1120,7 @@ function corr(a,b){
   return s/(Math.sqrt(sa*sb)||1);
 }
 function detectKey(){
-  if(MIC.keyN<120)return null; // precisa de ~6 s de música
+  if(MIC.keyN<70)return null; // precisa de ~3,5 s de música
   let best=null;
   for(let t=0;t<12;t++)for(const[mode,prof]of[['maior',KS_MAJ],['menor',KS_MIN]]){
     const r=corr(MIC.keyAcc,prof.map((_,k)=>prof[(k-t+12)%12])); // perfil com a tônica em t
@@ -1080,11 +1130,11 @@ function detectKey(){
 }
 const keyName=(t,mode)=>TONICS.find(x=>x[1]===t)[0]+(mode==='menor'?'m':'');
 function keyStep(now){
-  const k=detectKey();MIC.keyInfo=k;if(!k)return;
+  const k=detectKey();MIC.keyInfo=k;if(!k){if(MIC.frame%20===0)setHint('🎤 ouvindo o tom… '+Math.min(99,Math.round(MIC.keyN/.7))+'%');return;}
   const id=k.t+k.mode;
   if(id!==MIC.key){MIC.key=id;MIC.keySince=now;}
   // só troca o tom quando a detecção ficou estável por ~5 s, com boa confiança
-  if(S.autoKey&&k.r>.6&&now-MIC.keySince>5&&id!==MIC.keyDone&&S.prog===null&&S.rStep<0){
+  if(S.autoKey&&k.r>.5&&now-MIC.keySince>3&&id!==MIC.keyDone&&S.prog===null&&S.rStep<0){
     MIC.keyDone=id;
     if(k.t!==S.tonic||k.mode!==S.mode){setKey(k.t,k.mode);MIC.win=[];MIC.cur=null;
       toast(`Tom detectado: ${keyName(k.t,k.mode)} ${k.mode} · ${Math.round(k.r*100)}%`);}
@@ -1140,7 +1190,7 @@ function micUI(){
 $('#mic').onclick=async()=>{
   clearInterval(S.timer);
   if(S.mic){S.mic=false;micStop();micUI();return;}
-  S.mic=true;S.micMode=null;stopProg(true);micUI();
+  S.mic=true;S.micMode=null;stopProg(true);micUI();try{unlockAudio();}catch(e){}
   try{await micStart();if(!S.mic){micStop();return;}S.micMode='real';}
   catch(e){ // negado / sem suporte / sem HTTPS → mantém o modo demo
     if(!S.mic)return;
